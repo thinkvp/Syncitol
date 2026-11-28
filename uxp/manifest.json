@@ -24,6 +24,7 @@
   "requiredPermissions": {
     "localFileSystem": "fullAccess",
     "network": { "domains": ["https://api.github.com"] },
+    "launchProcess": { "schemes": ["https"], "extensions": [] },
     "enableAddon": true,
     "allowCodeGenerationFromStrings": false
   }

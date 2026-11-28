@@ -328,9 +328,17 @@ const updateCardClose = $("update-card-close");
 let updateReleaseUrl = UPDATE_PAGE_URL;
 let updateLatestVersion = null;
 
+// shell.openExternal needs the manifest's launchProcess permission (https), and
+// it returns a Promise: a refusal arrives as a rejection, not a throw, so both
+// paths are caught — otherwise a blocked link fails with no sign at all.
 function openExternal(url) {
-    try { require("uxp").shell.openExternal(url); }
-    catch (e) { log(`Could not open ${url}: ${(e && e.message) || "unknown error"}`, "warn"); }
+    const fail = (e) => log(`Could not open ${url}: ${(e && (e.message || String(e))) || "unknown error"}`, "warn");
+    try {
+        const result = require("uxp").shell.openExternal(url);
+        if (result && typeof result.then === "function") {
+            result.then((r) => { if (typeof r === "string" && r) fail(r); }, fail);
+        }
+    } catch (e) { fail(e); }
 }
 
 function lsGet(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
