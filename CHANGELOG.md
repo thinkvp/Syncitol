@@ -9,6 +9,15 @@ The earlier internal history is a **separate 1.x line** that ran to its own
 1.4.0 before that reset — unrelated to the 1.4.0 below — and is preserved in
 [CHANGELOG-legacy.md](CHANGELOG-legacy.md).
 
+## [1.9.2] - 2026-11-28
+
+### Fixed
+- **Links in the panel open again.** Release notes on the update banner,
+  Tips in the footer and the Ko-fi link on the tips card did nothing when
+  clicked: the plugin never asked Premiere Pro for permission to open a web
+  page. It does now, so the first link you click may ask once whether to
+  open it. If a link still can't open, the panel log says so.
+
 ## [1.9.1] - 2026-11-18
 
 ### Changed
