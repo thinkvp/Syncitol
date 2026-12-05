@@ -2952,7 +2952,13 @@ function applyRecordingDays(files, opts, det) {
                 "device simply has the wrong date, each day will only be aligned within itself. Auto-detect would treat this as one day.", "warn");
         }
     }
-    else if (daysPicker.mode === "single") close = false;
+    else if (daysPicker.mode === "single") {
+        close = false;
+        // Read for the log only: clocks days apart with no device on both
+        // dates is a wrong date, and saying "choose Multiple days" there sends
+        // the user to the one setting that aligns nothing.
+        if (multi && det) evidence = sessions.dayEvidence(files, { deviceOf: det.deviceOf });
+    }
     else {
         // Clocks a day or more apart are a multi-day shoot only if some device
         // recorded in more than one of the sessions. Otherwise each "day" is
@@ -3474,16 +3480,31 @@ async function refreshSequence(opts) {
         // When one device has a wildly wrong clock (years off) the per-track
         // anchor keeps each track compact; the audio pass aligns tracks later.
         let hasSpanViolation = false;
+        let spanTrackKey = null;
         for (const f of (daysClosed ? [] : enriched)) {
             const tk = `${f.trackType}_${f.trackIndex}`;
             const endSec = (f.recordStartMs - trackEarliestMs[tk]) / 1000 + f.durationSec;
             if (endSec > dsp.MAX_SPAN_SEC) {
                 hasSpanViolation = true;
+                spanTrackKey = tk;
                 break;
             }
         }
         const globalSpanSec = (Math.max(...enriched.map(f => f.recordStartMs + f.durationSec * 1000)) - globalEarliestMs) / 1000;
-        if (hasSpanViolation) {
+        // A track that runs past 24 hours because it holds TWO devices is not a
+        // multi-day shoot: one of them has the wrong date, and "Multiple days"
+        // would give each camera a day of its own and align nothing. The cure
+        // is a track per device, which the Track layout setting was told not
+        // to do.
+        const mixedSpan = (hasSpanViolation && !pendingPlan && det && !det.check.ok)
+            ? (det.check.mixed.find(m => m.trackKey === spanTrackKey) || null) : null;
+        if (mixedSpan) {
+            const names = mixedSpan.sourceIds
+                .map(id => (det.detection.sources.find(src => src.id === id) || {}).label || id).join(" and ");
+            log(`⚠ ${dsp.trackKeyLabel(spanTrackKey)} holds ${names}, and their clocks are more than a day apart, so laid out ` +
+                `as one device the track runs past Premiere’s 24-hour timecode. Set Track layout to Auto-detect (or Rebuild by ` +
+                `device) so each device gets a track of its own — a wrong date on one of them is then worked out automatically.`, "warn");
+        } else if (hasSpanViolation) {
             log(`\u26a0 A track runs past Premiere\u2019s 24-hour timecode — the footage looks like more than one day. ` +
                 `Set Recording days to Multiple days (or Auto-detect) to close the gaps between days.`, "warn");
         }
@@ -3505,7 +3526,9 @@ async function refreshSequence(opts) {
         setProgress(100);
         setTimeout(() => setProgress(0, false), 600);
 
-        if (hasSpanViolation) {
+        if (mixedSpan) {
+            log("Cannot build the sync sequence \u2014 a track that mixes devices cannot be laid out by one clock. Set Track layout to Auto-detect.", "error");
+        } else if (hasSpanViolation) {
             log("Cannot build the sync sequence \u2014 laid out by real clock time it runs past 24 hours. Set Recording days to Multiple days.", "error");
         } else if (opts.planLayout !== false) {
             log(`Ready to build "${scan.name}-SYNC".`, "success");
