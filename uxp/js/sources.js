@@ -572,12 +572,23 @@ function planSourceLayout(files, detection, clips, opts) {
 // re-keyed payload (dsp.planBuildAnchors(plan.payload).anchorMsByTrack).
 function placementTimes(plan, anchorMsByTrack) {
     const keyOf = (b) => (b.hasVideo ? "video_" + b.videoTrack : "audio_" + b.audioTrack);
-    return plan.blocks.map(b => {
+    const baseOf = (b) => {
         const anchor = anchorMsByTrack[keyOf(b)];
-        const base = isFinite(anchor) ? anchor : Math.min.apply(null, b.files.map(f => f.placeStartMs));
+        return isFinite(anchor) ? anchor : Math.min.apply(null, b.files.map(f => f.placeStartMs));
+    };
+    // Nothing can sit before 0:00. If an anchor ever asks for that, every
+    // placement slides later by the same amount: clamping the one early file
+    // to zero would move it against the rest of its own block.
+    let earliestSec = 0;
+    for (const b of plan.blocks) {
+        const base = baseOf(b);
+        for (const f of b.files) earliestSec = Math.min(earliestSec, (f.placeStartMs - base) / 1000);
+    }
+    return plan.blocks.map(b => {
+        const base = baseOf(b);
         return Object.assign({}, b, {
             files: b.files.map(f => Object.assign({}, f, {
-                startSec: Math.max(0, (f.placeStartMs - base) / 1000)
+                startSec: (f.placeStartMs - base) / 1000 - earliestSec
             }))
         });
     });

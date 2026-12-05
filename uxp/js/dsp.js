@@ -2128,11 +2128,12 @@
             var first = loners.shift();
             base = { keys: [first.trackKey], anchorMs: first.startMs, footage: footageOf(first), intervals: first.intervals.slice() };
         }
+        var shiftMsByKey = {};   // attached track -> how far its clock reads from the base's
         for (var l = 0; l < loners.length; l += 1) {
             var shift = bestWholeHourShift(loners[l].intervals, base.intervals);
             if (!shift) continue;
             var key = loners[l].trackKey;
-            out.anchorMsByTrack[key] = base.anchorMs + shift.hours * HOUR_MS;
+            shiftMsByKey[key] = shift.hours * HOUR_MS;
             out.hourShifted.push({ trackKey: key, hours: shift.hours, overlapSec: shift.overlapSec, toTrackKeys: base.keys.slice() });
             out.ungrouped = out.ungrouped.filter(function (u) { return u.trackKey !== key; });
             for (var n = 0; n < loners[l].intervals.length; n += 1) {
@@ -2140,6 +2141,31 @@
             }
             base.keys.push(key);
         }
+        if (!out.hourShifted.length) return;
+
+        // One anchor for the base and everything attached to it: the EARLIEST
+        // recording among them, read on the base's clock. The base's own first
+        // clip is not necessarily that — an attached camera that rolled a
+        // minute sooner sits before it, and anchoring to the base alone asked
+        // the build to put that camera's first clip at a negative time. The
+        // timeline cannot hold one, so the clip was left wherever it already
+        // was, out of step with the rest of its own track, and the audio pass
+        // then moved the track as one piece on the strength of another clip.
+        var earliestMs = base.anchorMs, lastMs = -Infinity;
+        for (var e = 0; e < base.intervals.length; e += 1) {
+            if (base.intervals[e].startMs < earliestMs) earliestMs = base.intervals[e].startMs;
+            if (base.intervals[e].endMs > lastMs) lastMs = base.intervals[e].endMs;
+        }
+        for (var a = 0; a < base.keys.length; a += 1) {
+            out.anchorMsByTrack[base.keys[a]] = earliestMs + (shiftMsByKey[base.keys[a]] || 0);
+        }
+        for (var gi = 0; gi < out.groups.length; gi += 1) {
+            if (base.keys.indexOf(out.groups[gi].trackKeys[0]) < 0) continue;
+            out.groups[gi].anchorMs = earliestMs;
+            out.groups[gi].spanSec = (lastMs - earliestMs) / 1000;
+        }
+        // A lone track that others were attached to is corroborated after all.
+        out.ungrouped = out.ungrouped.filter(function (u) { return base.keys.indexOf(u.trackKey) < 0; });
     }
 
     // A start time read out of the media itself, as opposed to derived from the

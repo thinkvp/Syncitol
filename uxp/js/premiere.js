@@ -605,6 +605,16 @@ async function planApplyVerify(project, sequence, scan, deltaByPath, undoLabel) 
     // Files applyStarts refused were never moved, so they are not expected to
     // have shifted — drop them from the verification set.
     for (const sk of result.skipped) delete requestedByPath[sk.filePath];
+    // Files the t=0 guard held back were never handed to applyStarts, so it
+    // cannot report them. They are just as unmoved — say so, or a clip left
+    // behind looks placed (the only sign used to be a low "placed n/m" count).
+    for (const filePath of blocked) {
+        result.skipped.push({
+            filePath,
+            instances: scan.clips.filter(c => c.filePath === filePath).length,
+            reason: "the move would have put it before the start of the timeline"
+        });
+    }
 
     let integrity = await verifyMovement(sequence, scan.clips, requestedByPath);
     const repair = await repairTornFiles(project, sequence, scan.clips, requestedByPath, integrity);
@@ -743,13 +753,23 @@ async function buildSyncSequence(clipPayload, baseName, layoutOpts) {
         }
     }
 
-    const deltaByPath = {};
+    const targetByPath = {};
+    let earliestTargetSec = 0;
     for (const path in entryByPath) {
         const entry = entryByPath[path];
-        const primary = primaryByPath[path];
-        if (!primary) continue; // file not present in the clone
+        if (!primaryByPath[path]) continue; // file not present in the clone
         const targetSec = (entry.recordStartMs - trackEarliestMs[trackKeyOf(entry)]) / 1000;
-        deltaByPath[path] = targetSec - primary.startSec;
+        targetByPath[path] = targetSec;
+        if (targetSec < earliestTargetSec) earliestTargetSec = targetSec;
+    }
+    // A clip cannot sit before 0:00, and the apply below leaves any file that
+    // would stay where it is — out of step with the rest of its own track. The
+    // anchors should never ask for that (dsp.attachWholeHourTracks), but if one
+    // ever does, slide the WHOLE layout later instead of dropping one clip.
+    if (earliestTargetSec < 0) step(`layout starts ${earliestTargetSec.toFixed(3)}s before 0:00 — sliding every clip later`);
+    const deltaByPath = {};
+    for (const path in targetByPath) {
+        deltaByPath[path] = targetByPath[path] - earliestTargetSec - primaryByPath[path].startSec;
     }
 
     step("8 applyStarts (" + scan.clips.length + " clips)");

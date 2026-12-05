@@ -300,6 +300,19 @@ test("placementTimes lays out sources that rolled together at their real offsets
     assert.strictEqual(startOf(/111_3872/), 32 * 60);
 });
 
+test("placementTimes slides the whole layout later rather than clamp one early file to 0:00", () => {
+    const plan = { blocks: [
+        { hasVideo: true, videoTrack: 0, files: [{ filePath: "a1", placeStartMs: 100000 }, { filePath: "a2", placeStartMs: 700000 }] },
+        { hasVideo: true, videoTrack: 1, files: [{ filePath: "b1", placeStartMs: 29000 }, { filePath: "b2", placeStartMs: 629000 }] }
+    ] };
+    // An anchor later than b1's start: clamping b1 to 0 would put it 71 s
+    // late against b2, which is how one clip of a track went unsynced.
+    const placed = sources.placementTimes(plan, { video_0: 100000, video_1: 100000 });
+    const starts = {};
+    for (const b of placed) for (const f of b.files) starts[f.filePath] = f.startSec;
+    assert.deepStrictEqual(starts, { a1: 71, a2: 671, b1: 0, b2: 600 });
+});
+
 test("followTrack finds where a forced reference's recordings went after a rebuild", () => {
     const clips = [
         { filePath: "cam.mxf", trackType: "audio", trackIndex: 0 },

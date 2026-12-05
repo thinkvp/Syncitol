@@ -2246,6 +2246,47 @@ test("planBuildAnchors lays a camera with the wrong date beside the camera it fi
     assert.ok(Math.abs((pos(files[1]) - pos(files[0])) - 60) < 1);
 });
 
+test("planBuildAnchors never places a wrong-date camera's first clip before 0:00", () => {
+    // Field case (concert, A7S3 + FX6): the FX6 reads 2433 days behind and
+    // rolled 71 s BEFORE the A7S3, which has a few seconds more footage and so
+    // is the base. Anchoring to the base's own first clip put 111_4039 at
+    // -71 s; the timeline refused the move and the clip stayed where it was.
+    const day = 86400000;
+    const at = (d, h, m, s) => d * day + ((h * 60 + m) * 60 + s) * 1000;
+    const files = [
+        { filePath: "C1787", trackType: "video", trackIndex: 0, recordStartMs: at(22433, 14, 0, 49), durationSec: 2459, timingSource: "creation_time" },
+        { filePath: "C1788", trackType: "video", trackIndex: 0, recordStartMs: at(22433, 14, 53, 7), durationSec: 3228, timingSource: "creation_time" },
+        { filePath: "111_4039", trackType: "video", trackIndex: 1, recordStartMs: at(20000, 13, 59, 38), durationSec: 2457, timingSource: "modification_date" },
+        { filePath: "111_4040", trackType: "video", trackIndex: 1, recordStartMs: at(20000, 14, 51, 55), durationSec: 3227, timingSource: "modification_date" }
+    ];
+    const layout = dsp.planBuildAnchors(files);
+    assert.strictEqual(layout.hourShifted.length, 1);
+    assert.strictEqual(layout.hourShifted[0].trackKey, "video_1");
+    const pos = (f) => (f.recordStartMs - layout.anchorMsByTrack[`${f.trackType}_${f.trackIndex}`]) / 1000;
+    assert.deepStrictEqual(files.map(pos), [71, 3209, 0, 3137]);
+    // The base had a track attached to it, so it is not "on its own" any more.
+    assert.deepStrictEqual(layout.ungrouped, []);
+});
+
+test("planBuildAnchors re-anchors a whole group when an attached track starts before it", () => {
+    const HOUR = 3600000;
+    const file = (name, type, idx, startMs, durationSec) =>
+        ({ filePath: name, trackType: type, trackIndex: idx, recordStartMs: startMs, durationSec, timingSource: "creation_time" });
+    const files = [
+        file("a1", "video", 0, 100 * HOUR, 1800), file("a2", "video", 0, 100 * HOUR + 2400000, 1800),
+        file("b1", "audio", 0, 100 * HOUR + 10000, 1800), file("b2", "audio", 0, 100 * HOUR + 2410000, 1800),
+        // Same two takes on a camera three hours ahead that rolled 30 s early.
+        file("c1", "video", 1, 103 * HOUR - 30000, 1800), file("c2", "video", 1, 103 * HOUR + 2370000, 1800)
+    ];
+    const layout = dsp.planBuildAnchors(files);
+    assert.strictEqual(layout.groups.length, 1);
+    assert.strictEqual(layout.hourShifted[0].hours, 3);
+    const pos = (f) => (f.recordStartMs - layout.anchorMsByTrack[`${f.trackType}_${f.trackIndex}`]) / 1000;
+    assert.deepStrictEqual(files.map(pos), [30, 2430, 40, 2440, 0, 2400]);
+    assert.strictEqual(layout.groups[0].anchorMs, 100 * HOUR - 30000);
+    assert.strictEqual(layout.groups[0].spanSec, 4240);   // c1's start (-30 s) to b2's end (4210 s)
+});
+
 test("bestWholeHourShift refuses an ambiguous recurring shoot", () => {
     const day = 24 * 3600000;
     const base = [0, 1, 2].map(d => ({ startMs: d * day, endMs: d * day + 3600000 }));
