@@ -2280,6 +2280,137 @@
         return out;
     }
 
+    // ─── Whole-reference per-clip search ──────────────────────────────────────
+    // The last resort for a clip nothing else could place. The coarse pass
+    // gives a track ONE offset from one clip, and the wide re-search above only
+    // reaches ±FINE_WIDE_REACH_SEC around it — so a clip that is not where its
+    // track-mates' offset puts it (a clip the build could not place, a
+    // timestamp that is simply wrong, files stamped by a copy) had no way back:
+    // in the field C1787 sat 72 s from its partner and stayed there. Here the
+    // clip is searched against a reference recording from end to end.
+    //
+    // A blind search over an hour of reference always finds SOME peak, so one
+    // probe proves nothing. The clip is cut into up to FINE_FULL_PROBES equal
+    // parts, a probe is taken from the middle of each, and judgeWideSearch
+    // then needs two of them to land on the same offset. Two wrong peaks
+    // agreeing to a third of a second across an hour does not happen by
+    // chance. A clip too short for two probes is not searched at all.
+    //
+    // Same probe shape as planWideSearch, so wideProbeDelta and judgeWideSearch
+    // serve both. opts: { maxRefSec } caps how much reference is read.
+    var FINE_FULL_PROBES = 3;
+    var FINE_FULL_PROBE_MIN_SEC = 20;
+    var FINE_FULL_PROBE_MAX_SEC = 60;
+
+    function planFullSearch(reference, target, opts) {
+        opts = opts || {};
+        var dur = target.resolvedEndSec - target.resolvedStartSec;
+        var refDur = reference.resolvedEndSec - reference.resolvedStartSec;
+        if (opts.maxRefSec && refDur > opts.maxRefSec) refDur = opts.maxRefSec;
+        var n = Math.min(FINE_FULL_PROBES, Math.floor(dur / FINE_FULL_PROBE_MIN_SEC));
+        if (!(n >= 2)) return [];
+        var part = dur / n;
+        var probeSec = Math.min(FINE_FULL_PROBE_MAX_SEC, part);
+        if (!(refDur >= probeSec)) return [];
+        var out = [];
+        for (var i = 0; i < n; i += 1) {
+            var at = i * part + (part - probeSec) / 2;
+            out.push({
+                targetTimelineSec: target.resolvedStartSec + at,
+                targetSourceOffsetSec: target.inPointSec + at,
+                probeDurSec: probeSec,
+                refTimelineSec: reference.resolvedStartSec,
+                refSourceOffsetSec: reference.inPointSec,
+                refDurSec: refDur
+            });
+        }
+        return out;
+    }
+
+    // Which unplaced clips get the whole-reference search, and in what order.
+    // It is the costliest step per clip, so it is capped: clips that HAD a
+    // reference under them and still failed come first (they are the ones most
+    // likely to be misplaced rather than simply unrecorded), longest first.
+    // Clips outside every reference recording are usually just that — b-roll
+    // shot while the reference was not rolling — and a shoot can hold dozens,
+    // so only a few of the longest are tried.
+    // candidates: [{ index, hadOverlap, durationSec }]. Returns
+    // { chosen: [index], skipped }.
+    var FINE_FULL_MAX_CLIPS = 12;
+    var FINE_FULL_MAX_UNCOVERED = 4;
+
+    function pickFullSearchClips(candidates, maxClips, maxUncovered) {
+        var cap = (maxClips === undefined || maxClips === null) ? FINE_FULL_MAX_CLIPS : maxClips;
+        var capUncovered = (maxUncovered === undefined || maxUncovered === null) ? FINE_FULL_MAX_UNCOVERED : maxUncovered;
+        var able = (candidates || []).filter(function (c) {
+            return c.durationSec >= 2 * FINE_FULL_PROBE_MIN_SEC;
+        });
+        able.sort(function (a, b) {
+            if (!!a.hadOverlap !== !!b.hadOverlap) return a.hadOverlap ? -1 : 1;
+            return b.durationSec - a.durationSec;
+        });
+        var chosen = [], uncovered = 0;
+        for (var i = 0; i < able.length && chosen.length < cap; i += 1) {
+            if (!able[i].hadOverlap) {
+                if (uncovered >= capUncovered) continue;
+                uncovered += 1;
+            }
+            chosen.push(able[i].index);
+        }
+        return { chosen: chosen, skipped: able.length - chosen.length };
+    }
+
+    // ─── Clock consistency, after the sync ────────────────────────────────────
+    // Every clip from one device carries the same clock error, so once the sync
+    // is done each sits the same distance from where its own clock would put
+    // it — give or take the seconds a timestamp can be out. A clip far from its
+    // device-mates' figure was either moved there by a good audio match (fine:
+    // audio outranks a clock) or is simply in the wrong place, and the audio
+    // pass only ever examines the clips it aligns: a REFERENCE clip that the
+    // build left behind, or a clip outside every reference recording, is never
+    // looked at again. This is the check that sees those.
+    //
+    // items: [{ filePath, groupKey, clockSec, startSec }] — groupKey is one
+    // device (and one recording day); clockSec the recording clock, startSec
+    // the final timeline position. Returns one entry per group that disagrees
+    // with itself: { groupKey, centreSec, outliers: [{ filePath, offSec }],
+    // split } — `split` when no majority agrees, so nobody can be called the
+    // odd one out and every clip is listed, offSec measured from the earliest.
+    // Loose on purpose: single clips legitimately sit ~12 s off their clock.
+    var CLOCK_AUDIT_TOL_SEC = 30;
+
+    function auditClockConsistency(items, tolSec) {
+        var tol = (tolSec === undefined || tolSec === null) ? CLOCK_AUDIT_TOL_SEC : tolSec;
+        var groups = {}, order = [], i;
+        for (i = 0; i < (items || []).length; i += 1) {
+            var it = items[i];
+            if (!isFinite(it.clockSec) || !isFinite(it.startSec)) continue;
+            if (!Object.prototype.hasOwnProperty.call(groups, it.groupKey)) { groups[it.groupKey] = []; order.push(it.groupKey); }
+            groups[it.groupKey].push({ filePath: it.filePath, e: it.startSec - it.clockSec });
+        }
+        var out = [];
+        for (var g = 0; g < order.length; g += 1) {
+            var list = groups[order[g]];
+            if (list.length < 2) continue;
+            var cluster = largestCluster(list.map(function (x) { return x.e; }), tol);
+            if (cluster.members.length === list.length) continue;
+            var lo = cluster.members[0], hi = cluster.members[cluster.members.length - 1];
+            var split = cluster.members.length * 2 <= list.length;
+            var base = cluster.centre;
+            if (split) {
+                base = Infinity;
+                for (i = 0; i < list.length; i += 1) if (list[i].e < base) base = list[i].e;
+            }
+            var outliers = [];
+            for (i = 0; i < list.length; i += 1) {
+                if (!split && list[i].e >= lo && list[i].e <= hi) continue;
+                outliers.push({ filePath: list[i].filePath, offSec: Math.round((list[i].e - base) * 1000) / 1000 });
+            }
+            out.push({ groupKey: order[g], centreSec: split ? null : cluster.centre, outliers: outliers, split: split });
+        }
+        return out;
+    }
+
     // slideMatch on a probe puts the target's audio `lagSec` into the reference
     // window — that is where on the timeline it belongs. Returns how far to MOVE
     // the target (positive = later).
@@ -2426,9 +2557,15 @@
         if (peers < FINE_OUTLIER_MIN_PEERS) return out;
         for (i = 0; i < vals.length; i += 1) {
             if (Math.abs(vals[i].d - centre) <= FINE_OUTLIER_SEC) continue;
+            // A shift that came from a wider search (rows[].confirmedWide) was
+            // put there by several probes agreeing and then passed the fine
+            // pass again from its new place. That is far more than one window
+            // scoring well, so it stands whatever the score.
+            var confirmed = rows[vals[i].index].confirmedWide === true;
             out.outliers.push({
                 index: vals[i].index, deltaSec: vals[i].d, score: vals[i].score,
-                keep: isFinite(vals[i].score) && vals[i].score >= FINE_OUTLIER_TRUST_SCORE
+                confirmed: confirmed,
+                keep: confirmed || (isFinite(vals[i].score) && vals[i].score >= FINE_OUTLIER_TRUST_SCORE)
             });
         }
         return out;
@@ -2535,6 +2672,10 @@
         FINE_WIDE_LONE_MIN_SCORE: FINE_WIDE_LONE_MIN_SCORE,
         FINE_RESCUE_MAX_SPREAD_SEC: FINE_RESCUE_MAX_SPREAD_SEC,
         planWideSearch: planWideSearch,
+        planFullSearch: planFullSearch,
+        pickFullSearchClips: pickFullSearchClips,
+        auditClockConsistency: auditClockConsistency,
+        CLOCK_AUDIT_TOL_SEC: CLOCK_AUDIT_TOL_SEC,
         wideProbeDelta: wideProbeDelta,
         judgeWideSearch: judgeWideSearch,
         FINE_TUNE_AGREE_MIN_OVERLAP_SEC: FINE_TUNE_AGREE_MIN_OVERLAP_SEC,

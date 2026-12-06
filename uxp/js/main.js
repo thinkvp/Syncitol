@@ -85,6 +85,7 @@ let originalSeqName = null;    // the sequence Auto Sync started from
 let noAudioPaths = new Set();  // files with no audio stream (drone footage): placed by clock, never audio-matched
 let leftOutPlan = null;        // dsp.planLeftOutItems of the scanned sequence: stills and graphics kept out of -SYNC
 let lastLeftOut = null;        // what the last build actually left out: { stills:[path], graphics:[label], notRemoved }
+let lastSources = null;        // { sourceOf: path → device id, label: id → name, suspect: Set(id) } from the last planning scan
 
 // ─── DOM refs ─────────────────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
@@ -2195,8 +2196,18 @@ async function measureTwoPoints(reference, target, channels) {
 // coarse envelope rate, one channel pairing at a time from the peak files when
 // both have one (else the decoded mix on both sides — never one of each).
 // Returns dsp.judgeWideSearch's { deltaSec, score, agreed } or null.
-async function wideSearch(reference, target) {
-    const probes = dsp.planWideSearch(reference, target);
+function wideSearch(reference, target) {
+    return probeSearch(reference, target, dsp.planWideSearch(reference, target));
+}
+
+// The same, against the whole of `reference` — see dsp.planFullSearch. The
+// reference envelope is one read shared by every probe (and, decoded, by the
+// coarse pass's own full scan of that file).
+function fullSearch(reference, target) {
+    return probeSearch(reference, target, dsp.planFullSearch(reference, target, { maxRefSec: COARSE_REF_MAX_SEC }));
+}
+
+async function probeSearch(reference, target, probes) {
     if (!probes.length) return null;
     const [refPek, tgtPek] = await Promise.all([pek.resolvePek(reference.filePath), pek.resolvePek(target.filePath)]);
     const usePek = !!(refPek && tgtPek);
@@ -2250,14 +2261,54 @@ async function widenAndRetry(target, first, attempt, placed) {
         wide = null; // the wide search is opportunistic — the first outcome stands
     }
     if (!wide || Math.abs(wide.deltaSec) < dsp.FINE_TUNE_MIN_APPLY_SEC) return first;
+    const agree = `${wide.agreed} probe${wide.agreed !== 1 ? "s" : ""} agree, score ${wide.score.toFixed(2)}`;
+    return retryAt(target, first, attempt, placed, wide, {
+        found: `↻ ${target.clipName}: outside the fine pass's ±${dsp.FINE_TUNE_MAX_SHIFT_SEC}s reach — a wider ±${dsp.FINE_WIDE_REACH_SEC}s search puts it ${formatSignedSeconds(wide.deltaSec)} from where it sat (${agree}). Fine-tuning from there:`,
+        unconfirmed: `ℹ ${target.clipName}: a wider ±${dsp.FINE_WIDE_REACH_SEC}s search pointed ${formatSignedSeconds(wide.deltaSec)} away, but the fine pass could not confirm it there — left in place.`
+    });
+}
 
+// The last resort for a clip still unplaced: search each of `references` from
+// end to end (dsp.planFullSearch) and, where two or more probes agree, move the
+// clip there and run the fine pass again — exactly as widenAndRetry does, and
+// undone the same way if the fine pass cannot confirm it.
+async function searchEverywhere(target, first, attempt, placed, references) {
+    let found = null, foundRef = null;
+    try {
+        for (const reference of references) {
+            throwIfCancelled();
+            found = await fullSearch(reference, target);
+            if (found) { foundRef = reference; break; }
+        }
+    } catch (e) {
+        if (e && e.cancelled) throw e;
+        found = null; // opportunistic, like the wide search — the first outcome stands
+    }
+    if (!found || Math.abs(found.deltaSec) < dsp.FINE_TUNE_MIN_APPLY_SEC) return first;
+    const agree = `${found.agreed} probe${found.agreed !== 1 ? "s" : ""} from different parts of the clip agree, score ${found.score.toFixed(2)}`;
+    return retryAt(target, first, attempt, placed, found, {
+        found: `↻ ${target.clipName}: not where the rest of its track's offset put it — searched against the whole of ${foundRef.clipName}, it belongs ${formatSignedSeconds(found.deltaSec)} from where it sat (${agree}). Fine-tuning from there:`,
+        unconfirmed: `ℹ ${target.clipName}: a search of the whole of ${foundRef.clipName} pointed ${formatSignedSeconds(found.deltaSec)} away, but the fine pass could not confirm it there — left in place.`
+    });
+}
+
+// Move `target` by what a wider search found (`wide.deltaSec`) and run the fine
+// pass again from there. `text`: { found, unconfirmed } log lines.
+async function retryAt(target, first, attempt, placed, wide, text) {
     target.resolvedStartSec += wide.deltaSec;
     target.resolvedEndSec += wide.deltaSec;
-    const second = await attempt();
+    let second;
+    try {
+        second = await attempt();
+    } catch (e) {
+        target.resolvedStartSec -= wide.deltaSec;
+        target.resolvedEndSec -= wide.deltaSec;
+        throw e;
+    }
     if (!placed(second)) {
         target.resolvedStartSec -= wide.deltaSec;
         target.resolvedEndSec -= wide.deltaSec;
-        first.lines.push([`ℹ ${target.clipName}: a wider ±${dsp.FINE_WIDE_REACH_SEC}s search pointed ${formatSignedSeconds(wide.deltaSec)} away, but the fine pass could not confirm it there — left in place.`, "info"]);
+        first.lines.push([text.unconfirmed, "info"]);
         return first;
     }
 
@@ -2265,10 +2316,13 @@ async function widenAndRetry(target, first, attempt, placed) {
     const fineSec = second.adjustment ? second.adjustment.deltaSec : 0;
     const total = Math.round((wide.deltaSec + fineSec) * 1000) / 1000;
     const lines = first.lines.concat(
-        [[`↻ ${target.clipName}: outside the fine pass's ±${dsp.FINE_TUNE_MAX_SHIFT_SEC}s reach — a wider ±${dsp.FINE_WIDE_REACH_SEC}s search puts it ${formatSignedSeconds(wide.deltaSec)} from where it sat (${wide.agreed} probe${wide.agreed !== 1 ? "s" : ""} agree, score ${wide.score.toFixed(2)}). Fine-tuning from there:`, "info"]],
+        [[text.found, "info"]],
         second.lines,
         [[`✓ ${target.clipName}: total shift ${formatSignedSeconds(total)}`, "success"]]);
     const row = second.row;
+    // Several probes agreed and the fine pass then confirmed it: the outlier
+    // guard must not hand this clip its track's typical shift instead.
+    row.confirmedWide = true;
     if (Math.abs(total) < dsp.FINE_TUNE_MIN_APPLY_SEC) {
         row.status = "aligned";
         delete row.deltaSec;
@@ -2433,8 +2487,49 @@ async function analyzeFineTune(anchors, onProgress) {
         for (const [msg, type] of lines) log(msg, type);
         if (onProgress) onProgress(doneCount, nonBaseTotal);
 
-        return { adjustment, row };
+        // `full` is what the second look below needs to try this clip again.
+        return { adjustment, row, full: placed(outcome) ? null : { target, outcome, attempt, placed, logged: lines.length } };
     });
+
+    // ── A second look at the clips still unplaced ────────────────────────
+    // Everything above searched around where the clip already sits: ±5 s,
+    // then ±30 s. A clip that is NOT near where its track's offset put it is
+    // out of reach of both, so each one left is searched against the
+    // reference recordings from end to end (dsp.planFullSearch). One at a
+    // time and capped: it is the costliest step per clip.
+    {
+        const pending = [];
+        outcomes.forEach((o, i) => {
+            if (!o.full) return;
+            const t = o.full.target;
+            pending.push({ index: i, hadOverlap: !!o.full.outcome.hadOverlap, durationSec: t.resolvedEndSec - t.resolvedStartSec });
+        });
+        const pick = dsp.pickFullSearchClips(pending);
+        if (pick.chosen.length) {
+            log(`Fine tune: ${pick.chosen.length} clip${pick.chosen.length !== 1 ? "s" : ""} could not be placed near ` +
+                `where the track's offset put ${pick.chosen.length !== 1 ? "them" : "it"} — searching the whole reference for ` +
+                `${pick.chosen.length !== 1 ? "each" : "it"}` +
+                (pick.skipped ? ` (${pick.skipped} more left as they are: the search is rationed)` : "") + "…");
+        }
+        for (const index of pick.chosen) {
+            throwIfCancelled();
+            const { target, outcome, attempt, placed, logged } = outcomes[index].full;
+            setBusy(`Fine tuning — searching the whole reference for ${target.clipName}…`);
+            // The references under the clip first, then the rest, longest
+            // first; never another recording day's.
+            const under = new Set(outcome.overlapRefs);
+            const refs = anchors
+                .filter(a => a.layerOrder < target.layerOrder)
+                .filter(a => target.session === undefined || a.session === undefined || a.session === target.session)
+                .sort((a, b) => (under.has(b) - under.has(a)) || byDurationDesc(a, b))
+                .slice(0, COARSE_MAX_REF_CANDIDATES);
+            const result = await searchEverywhere(target, outcome, attempt, placed, refs);
+            for (const [msg, type] of result.lines.slice(logged)) log(msg, type);
+            outcomes[index].adjustment = result.adjustment;
+            outcomes[index].row = result.row;
+        }
+        if (pick.chosen.length) setBusy("Fine tuning — per-clip pass…");
+    }
 
     // ── Outliers within a track ──────────────────────────────────────────
     // A clip asking for seconds more than its track-mates is usually a match
@@ -2454,6 +2549,13 @@ async function analyzeFineTune(anchors, onProgress) {
                 const outcome = outcomes[idxs[o.index]];
                 const row = outcome.row;
                 const off = formatSignedSeconds(o.deltaSec - guard.centreSec);
+                if (o.confirmed) {
+                    // Placed by a wider search and confirmed there: it is an
+                    // outlier because it was misplaced, not because it is wrong.
+                    notes.push(`ℹ ${row.label}: shift ${formatSignedSeconds(o.deltaSec)} is ${off} away from the other clips on ` +
+                        `${dsp.trackKeyLabel(key)}, found by a wider search whose probes agreed — it stands.`);
+                    continue;
+                }
                 row.check = true;
                 if (o.keep) {
                     row.checkReason = `its shift is ${off} from the rest of ${dsp.trackKeyLabel(key)}, kept on a strong match`;
@@ -3147,6 +3249,85 @@ async function repackSequence(slots, scanBefore) {
     return true;
 }
 
+// ─── Clock consistency, once every clip is in its final place ────────────────
+// dsp.auditClockConsistency: clips from one device should all end up the same
+// distance from their own recording clock. One that does not, and that no audio
+// match vouches for, is flagged — this is the only check that ever looks at a
+// reference clip or at a clip outside every reference recording, both of which
+// simply stay where the build put them.
+async function auditClocks() {
+    if (!clipPayload || !lastSyncResult) return;
+    try {
+        const scan = await premiere.scanActiveSequence();
+        const startOf = {};
+        for (const c of scan.clips) {
+            if (!(c.filePath in startOf) || c.startSec < startOf[c.filePath]) startOf[c.filePath] = c.startSec;
+        }
+        const implausible = new Set(dsp.assessTimingPlausibility(clipPayload).implausible);
+        const sessionOf = sessionIndexByPath();
+        const items = [];
+        const nameOf = {};   // group → what to call it in the log
+        for (const f of clipPayload) {
+            const tk = `${f.trackType}_${f.trackIndex}`;
+            if (!isEmbeddedSource(f.timingSource) || implausible.has(tk) || !(f.filePath in startOf)) continue;
+            // Grouped by the DEVICE the scan detected, not by track: a track
+            // the user kept can hold two cameras, whose clocks owe each other
+            // nothing. A device whose timestamps are batch stamps has no clock
+            // to be consistent with.
+            const src = lastSources ? lastSources.sourceOf[f.filePath] : null;
+            if (src && lastSources.suspect.has(src)) continue;
+            // …and by recording day: tightening the gaps between days slides
+            // each day on its own.
+            const day = sessionOf && f.filePath in sessionOf ? sessionOf[f.filePath] : "";
+            const groupKey = `${src || tk}|${day}`;
+            nameOf[groupKey] = (src && lastSources.label[src]) || dsp.trackKeyLabel(tk);
+            items.push({ filePath: f.filePath, groupKey, clockSec: f.recordStartMs / 1000, startSec: startOf[f.filePath] });
+        }
+
+        // A clean audio match outranks a clock: only the clips nothing vouches for.
+        const rowByPath = new Map(lastSyncResult.rows.filter(r => r.filePath).map(r => [r.filePath, r]));
+        const vouched = (p) => {
+            const r = rowByPath.get(p);
+            return !!r && !r.check && !r.outOfRange && (r.status === "shifted" || r.status === "aligned");
+        };
+        const flag = (filePath, reason) => {
+            let row = rowByPath.get(filePath);
+            if (!row) {
+                row = { scope: "clip", label: audio.baseName(filePath), filePath, status: "kept" };
+                lastSyncResult.rows.push(row);
+                rowByPath.set(filePath, row);
+            }
+            row.check = true;
+            row.checkReason = reason;
+        };
+
+        for (const g of dsp.auditClockConsistency(items)) {
+            const odd = g.outliers.filter(o => !vouched(o.filePath));
+            if (!odd.length) continue;
+            const where = nameOf[g.groupKey];
+            if (g.split) {
+                const spread = Math.max(...g.outliers.map(o => o.offSec));
+                const names = g.outliers.slice(0, 4).map(o => audio.baseName(o.filePath)).join(", ") + (g.outliers.length > 4 ? "…" : "");
+                for (const o of odd) flag(o.filePath, `its position disagrees with its recording clock by up to ${formatDuration(spread * 1000)} against the other clips from the same device`);
+                log(`⚠ ${where}: its clips (${names}) do not sit the way their own recording clocks say they were shot — ` +
+                    `up to ${formatDuration(spread * 1000)} out against each other — and no audio match confirms where ` +
+                    `${odd.map(o => audio.baseName(o.filePath)).join(", ")} ${odd.length !== 1 ? "are" : "is"}. Check ${odd.length !== 1 ? "them" : "it"}.`, "warn");
+                continue;
+            }
+            for (const o of odd) {
+                const dir = o.offSec > 0 ? "later" : "earlier";
+                const by = formatDuration(Math.abs(o.offSec) * 1000);
+                flag(o.filePath, `it sits ${by} ${dir} than its recording clock puts it against the rest of ${where}, with no audio match to confirm it`);
+                log(`⚠ ${audio.baseName(o.filePath)} sits ${by} ${dir} than its own recording clock puts it against the other ` +
+                    `clips from the same device (${where}), and no audio match confirms where it is. Check it.`, "warn");
+            }
+        }
+    } catch (e) {
+        if (e && e.cancelled) throw e;
+        trace(`clock audit failed: ${e.message}`);   // a check, never a reason to fail a finished sync
+    }
+}
+
 // Clips the fine pass could not vouch for, listed in the log with the reason.
 // (They are also flagged in the Sync Results table; nothing goes on the
 // timeline.)
@@ -3381,6 +3562,15 @@ async function refreshSequence(opts) {
         // than one recording session. Every plan below works on the
         // closed-up times.
         const det = opts.planLayout !== false ? await detectDevices(scan, enriched) : null;
+        if (det) {
+            // Kept for the clock check after the sync (auditClocks): which
+            // device each file came from, whatever track it ends up on.
+            lastSources = { sourceOf: det.detection.sourceOf, label: {}, suspect: new Set() };
+            for (const src of det.detection.sources) {
+                lastSources.label[src.id] = src.label;
+                if (src.timingSuspect) lastSources.suspect.add(src.id);
+            }
+        }
         enriched = applyRecordingDays(enriched, opts, det);
         const daysClosed = enriched.some(f => f.rawRecordStartMs !== undefined);
         // Closed-up days: every clock-dated track shares one anchor, and the
@@ -3887,6 +4077,7 @@ async function autoSync() {
         await fineTuneAudio();
         if (!cancelRequested) await finishLayout();
         if (!cancelRequested) await markRecordingDays();
+        if (!cancelRequested) await auditClocks();
         if (!cancelRequested) logClipsToCheck();
         if (!cancelRequested) logSyncSummary();
         log(cancelRequested ? "Auto Sync cancelled." : `Auto Sync complete in ${formatDuration(Date.now() - startedAt)} (${stepBreakdown()}).`,

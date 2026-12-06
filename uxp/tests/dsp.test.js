@@ -2302,3 +2302,156 @@ test("bestWholeHourShift finds a time-zone error", () => {
     // One take alone is not evidence enough.
     assert.strictEqual(dsp.bestWholeHourShift(cam.slice(0, 1), base), null);
 });
+
+// ─── Whole-reference per-clip search ──────────────────────────────────────────
+
+// mulberry32: a small seeded generator with no short cycles (a naive LCG in
+// doubles repeats, and a repeating "random" envelope matches itself).
+function seededRandom(seed) {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6D2B79F5) >>> 0;
+        let t = a;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+test("planFullSearch cuts the clip into parts and probes the middle of each against the whole reference", () => {
+    const reference = { inPointSec: 5, resolvedStartSec: 100, resolvedEndSec: 3700 };
+    const target = { inPointSec: 2, resolvedStartSec: 40, resolvedEndSec: 340 };   // 300 s
+    const probes = dsp.planFullSearch(reference, target);
+    assert.strictEqual(probes.length, 3);
+    assert.deepStrictEqual(probes.map(p => p.probeDurSec), [60, 60, 60]);
+    assert.deepStrictEqual(probes.map(p => p.targetTimelineSec), [60, 160, 260]);
+    assert.deepStrictEqual(probes.map(p => p.targetSourceOffsetSec), [22, 122, 222]);
+    for (const p of probes) {
+        assert.strictEqual(p.refTimelineSec, 100);
+        assert.strictEqual(p.refSourceOffsetSec, 5);
+        assert.strictEqual(p.refDurSec, 3600);
+    }
+    assert.strictEqual(dsp.planFullSearch(reference, target, { maxRefSec: 600 })[0].refDurSec, 600);
+});
+
+test("planFullSearch will not search a clip too short for two probes to agree", () => {
+    const reference = { inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 3600 };
+    assert.deepStrictEqual(dsp.planFullSearch(reference, { inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 39 }), []);
+    assert.strictEqual(dsp.planFullSearch(reference, { inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 45 }).length, 2);
+    // …nor against a reference shorter than one probe.
+    assert.deepStrictEqual(dsp.planFullSearch({ inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 15 },
+        { inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 300 }), []);
+});
+
+test("the whole-reference search finds a clip left 72 s from its partner (C1787)", () => {
+    // 10 Hz envelopes. The reference recording sits at 0 s on the timeline; the
+    // clip is the same audio from 3 s into it, but sits at -72 s — where a
+    // track-wide offset learned from another clip left it.
+    const RATE = 10;
+    const rand = seededRandom(7);
+    const ref = new Float32Array(2400 * RATE);
+    for (let i = 0; i < ref.length; i += 1) ref[i] = rand();
+    const tgt = new Float32Array(600 * RATE);
+    for (let i = 0; i < tgt.length; i += 1) tgt[i] = ref[i + 3 * RATE] + (rand() - 0.5) * 0.4;
+
+    const reference = { inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 2400 };
+    const target = { inPointSec: 0, resolvedStartSec: -72, resolvedEndSec: 528 };
+    const probes = dsp.planFullSearch(reference, target);
+    assert.strictEqual(probes.length, 3);
+    const points = probes.map(p => {
+        const from = Math.round(p.targetSourceOffsetSec * RATE);
+        const m = dsp.slideMatch(ref, tgt.subarray(from, from + Math.round(p.probeDurSec * RATE)),
+            { envelopeRate: RATE, minOverlapSec: p.probeDurSec * 0.8 });
+        return { score: m.score, deltaSec: dsp.wideProbeDelta(p, m.lagSec) };
+    });
+    const found = dsp.judgeWideSearch(points, probes.length);
+    assert.ok(found, "the probes agree");
+    assert.strictEqual(found.agreed, 3);
+    assert.ok(Math.abs(found.deltaSec - 75) < 0.11, `moves it +75 s (got ${found.deltaSec})`);
+});
+
+test("the whole-reference search finds nothing for audio the reference never recorded", () => {
+    const RATE = 10;
+    const rand = seededRandom(99);
+    const ref = new Float32Array(2400 * RATE);
+    for (let i = 0; i < ref.length; i += 1) ref[i] = rand();
+    const tgt = new Float32Array(300 * RATE);
+    for (let i = 0; i < tgt.length; i += 1) tgt[i] = rand();
+    const probes = dsp.planFullSearch({ inPointSec: 0, resolvedStartSec: 0, resolvedEndSec: 2400 },
+        { inPointSec: 0, resolvedStartSec: 500, resolvedEndSec: 800 });
+    const points = probes.map(p => {
+        const from = Math.round(p.targetSourceOffsetSec * RATE);
+        const m = dsp.slideMatch(ref, tgt.subarray(from, from + Math.round(p.probeDurSec * RATE)),
+            { envelopeRate: RATE, minOverlapSec: p.probeDurSec * 0.8 });
+        return { score: m.score, deltaSec: dsp.wideProbeDelta(p, m.lagSec) };
+    });
+    assert.strictEqual(dsp.judgeWideSearch(points, probes.length), null);
+});
+
+test("pickFullSearchClips takes clips that had a reference first, longest first, up to the cap", () => {
+    const pick = dsp.pickFullSearchClips([
+        { index: 0, hadOverlap: false, durationSec: 900 },
+        { index: 1, hadOverlap: true, durationSec: 60 },
+        { index: 2, hadOverlap: true, durationSec: 30 },    // too short for two probes
+        { index: 3, hadOverlap: true, durationSec: 400 },
+        { index: 4, hadOverlap: false, durationSec: 100 }
+    ], 3);
+    assert.deepStrictEqual(pick.chosen, [3, 1, 0]);
+    assert.strictEqual(pick.skipped, 1);
+    assert.deepStrictEqual(dsp.pickFullSearchClips([]), { chosen: [], skipped: 0 });
+    // Clips outside every reference recording (b-roll, usually) are rationed.
+    const broll = [];
+    for (let i = 0; i < 10; i += 1) broll.push({ index: i, hadOverlap: false, durationSec: 60 + i });
+    broll.push({ index: 10, hadOverlap: true, durationSec: 45 });
+    assert.deepStrictEqual(dsp.pickFullSearchClips(broll), { chosen: [10, 9, 8, 7, 6], skipped: 6 });
+});
+
+test("guardTrackOutliers lets a shift a wider search confirmed stand, whatever its score", () => {
+    const rows = [
+        { status: "shifted", deltaSec: 0.1, score: 0.8 }, { status: "shifted", deltaSec: 0.2, score: 0.8 },
+        { status: "shifted", deltaSec: -0.1, score: 0.8 },
+        { status: "shifted", deltaSec: 72.4, score: 0.41, confirmedWide: true }
+    ];
+    const g = dsp.guardTrackOutliers(rows);
+    assert.strictEqual(g.outliers.length, 1);
+    assert.strictEqual(g.outliers[0].keep, true);
+    assert.strictEqual(g.outliers[0].confirmed, true);
+    rows[3].confirmedWide = false;
+    assert.strictEqual(dsp.guardTrackOutliers(rows).outliers[0].keep, false);
+});
+
+// ─── Clock consistency after the sync ─────────────────────────────────────────
+
+test("auditClockConsistency passes a device whose clips all moved together", () => {
+    const items = [
+        { filePath: "a1", groupKey: "cam", clockSec: 1000, startSec: 0 },
+        { filePath: "a2", groupKey: "cam", clockSec: 4000, startSec: 3001.2 },
+        { filePath: "a3", groupKey: "cam", clockSec: 8000, startSec: 6988 },     // a clip 12 s off its clock is ordinary
+        { filePath: "b1", groupKey: "rec", clockSec: 500, startSec: 9000 }       // alone: nothing to compare
+    ];
+    assert.deepStrictEqual(dsp.auditClockConsistency(items), []);
+});
+
+test("auditClockConsistency names the clip that is not where its device-mates are", () => {
+    const items = [
+        { filePath: "a1", groupKey: "cam", clockSec: 1000, startSec: 0 },
+        { filePath: "a2", groupKey: "cam", clockSec: 4000, startSec: 3000 },
+        { filePath: "a3", groupKey: "cam", clockSec: 8000, startSec: 7071 }
+    ];
+    const out = dsp.auditClockConsistency(items);
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].split, false);
+    assert.deepStrictEqual(out[0].outliers, [{ filePath: "a3", offSec: 71 }]);
+});
+
+test("auditClockConsistency calls two clips that disagree a split, not one of them wrong (111_4039 / 111_4040)", () => {
+    // The reference camera after the old build: 111_4039 left at 0:00, 71 s
+    // late against 111_4040, which was placed by its clock.
+    const out = dsp.auditClockConsistency([
+        { filePath: "111_4039", groupKey: "fx6", clockSec: 50378, startSec: 0 },
+        { filePath: "111_4040", groupKey: "fx6", clockSec: 53515, startSec: 3066 }
+    ]);
+    assert.strictEqual(out.length, 1);
+    assert.strictEqual(out[0].split, true);
+    assert.deepStrictEqual(out[0].outliers, [{ filePath: "111_4039", offSec: 71 }, { filePath: "111_4040", offSec: 0 }]);
+});
