@@ -2,7 +2,7 @@
   "manifestVersion": 6,
   "id": "com.thinkvp.syncitol",
   "name": "Syncitol",
-  "version": "1.9.2",
+  "version": "1.9.6",
   "main": "index.html",
   "host": {
     "app": "premierepro",

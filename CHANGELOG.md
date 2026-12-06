@@ -9,6 +9,46 @@ The earlier internal history is a **separate 1.x line** that ran to its own
 1.4.0 before that reset — unrelated to the 1.4.0 below — and is preserved in
 [CHANGELOG-legacy.md](CHANGELOG-legacy.md).
 
+## [1.9.6] - 2026-12-06
+
+### Fixed
+- **A camera with the wrong date no longer leaves a clip far from its
+  partner.** When one camera's clock was whole hours out (wrong date or time
+  zone) and its first clip began before the other camera's, that clip
+  belonged before 0:00 of the timeline. It was pinned at 0:00 instead, so it
+  sat as far from its partner as the two had started apart — over a minute
+  in the report that found this — and the audio pass could not reach it. The
+  whole layout now slides later so every clip keeps its true place. The same
+  applies to a layout rebuilt by device.
+- **A clip that can't be moved is reported.** A clip whose correction would
+  have put it before the start of the timeline was left where it was without
+  a word. The log now says it was left unsynced.
+- **A track that mixes cameras is pointed at the right setting.** With two
+  cameras on one track, Keep my tracks and a camera with the wrong date, the
+  build was refused with advice to set Recording days to Multiple days, which
+  did not help. It now names the devices on the track and says to set Track
+  layout to Auto-detect.
+
+### Added
+- **A second look for clips that could not be placed.** A clip that isn't
+  near where the rest of its track ended up was out of reach of the fine
+  pass (±5 s) and the wider search (±30 s). It is now searched against the
+  whole of the reference recordings. It only moves when probes from
+  different parts of the clip agree on the same place and the fine pass
+  confirms it there. Clips under 40 s are not searched, and at most 12 clips
+  a sync are (4 for clips recorded while the reference wasn't rolling), so a
+  shoot full of b-roll stays quick.
+- **A clock check after the sync.** Clips from one camera should all end up
+  the same distance from their own recording clock. A clip more than 30 s
+  out against the others from that camera, with no audio match to vouch for
+  it, is logged and counted under clips to check. Nothing is moved.
+
+### Changed
+- **A clip found by a wider search keeps its place.** A clip moved by the
+  ±30 s search and then confirmed by the fine pass could still be handed its
+  track's typical shift if its score was under 0.75. It now stays where the
+  search and the fine pass agreed it belongs.
+
 ## [1.9.2] - 2026-11-28
 
 ### Fixed
